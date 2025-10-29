@@ -1,1 +1,1403 @@
 quotex-future-candles (2).zip
+import asyncio
+import os
+from datetime import datetime, timedelta, timezone
+from dotenv import load_dotenv
+from pyquotex.stable_api import Quotex
+import pandas as pd
+import numpy as np
+from ta.momentum import RSIIndicator, StochasticOscillator
+from ta.trend import EMAIndicator, MACD, ADXIndicator, SMAIndicator, PSARIndicator
+from ta.volatility import BollingerBands, AverageTrueRange
+import logging
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from io import BytesIO
+
+load_dotenv(override=False)
+
+# UTC+6 timezone
+UTC_PLUS_6 = timezone(timedelta(hours=6))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+class QuotexSignalsBot:
+    def __init__(self, signal_callback=None, result_callback=None):
+        self.quotex_email = os.getenv('QUOTEX_EMAIL')
+        self.quotex_password = os.getenv('QUOTEX_PASSWORD')
+        
+        if not all([self.quotex_email, self.quotex_password]):
+            raise ValueError("Missing required environment variables. Please check your .env file.")
+        
+        self.client = None
+        self.signal_callback = signal_callback
+        self.result_callback = result_callback
+        self.latest_signal = None
+        self.all_assets = ['USDARS_otc', 'USDBRL_otc', 'USDMXN_otc', 'NZDJPY_otc', 'USDCAD_otc']
+        self.timeframe = 60
+        self.signal_history = []
+        self.special_signal_history = []
+        self.min_payout = 80
+        self.max_payout = 98
+        self.active_signals = []
+        self.signal_counter = 0
+        self.pair_last_send_time = {}
+        self.pair_cooldown_minutes = 3
+        
+    async def connect_quotex(self):
+        """Connect to Quotex account"""
+        try:
+            self.client = Quotex(
+                email=self.quotex_email,
+                password=self.quotex_password,
+                lang="en"
+            )
+            
+            check, reason = await self.client.connect()
+            
+            if check:
+                logger.info("âœ… Successfully connected to Quotex")
+                return True
+            else:
+                logger.error(f"âŒ Failed to connect to Quotex: {reason}")
+                return False
+                
+        except Exception as e:
+            error_msg = str(e)
+            logger.error(f"âŒ Quotex connection error: {error_msg}")
+            
+            if "Login failed" in error_msg:
+                logger.error("ðŸ“§ Please verify your Quotex credentials are correct:")
+                logger.error(f"   - Email: {self.quotex_email}")
+                logger.error("   - Check QUOTEX_PASSWORD in Secrets")
+                logger.error("   - Ensure 2FA is disabled or you can enter the PIN code")
+                logger.error("   - Try logging in manually at https://qxbroker.com to verify")
+            
+            return False
+    
+    async def get_current_price(self, asset):
+        """Get current price for an asset"""
+        try:
+            df = await self.get_candles(asset, duration=5)
+            if df is not None and len(df) > 0:
+                return df.iloc[-1]['close']
+            return None
+        except Exception as e:
+            logger.error(f"âŒ Error getting current price for {asset}: {str(e)}")
+            return None
+    
+    async def check_signal_results(self):
+        """Check results of active signals and update with close prices"""
+        now = datetime.now(UTC_PLUS_6)
+        signals_to_remove = []
+        
+        for i, signal in enumerate(self.active_signals):
+            expiry_time = signal.get('expiry_time')
+            if expiry_time and now >= expiry_time:
+                asset = signal['asset']
+                entry_price = signal['entry_price']
+                direction = signal['direction']
+                
+                close_price = await self.get_current_price(asset)
+                
+                if close_price:
+                    if direction == 'CALL':
+                        result = 'WIN' if close_price > entry_price else 'LOSS'
+                    else:
+                        result = 'WIN' if close_price < entry_price else 'LOSS'
+                    
+                    signal['close_price'] = close_price
+                    signal['result'] = result
+                    
+                    logger.info(f"ðŸ“Š Signal Result: {asset} {direction} - {result}")
+                    logger.info(f"   Entry: {entry_price} | Close: {close_price}")
+                    
+                    # Call the callback to notify app about result
+                    if self.result_callback:
+                        try:
+                            if asyncio.iscoroutinefunction(self.result_callback):
+                                await self.result_callback(signal)
+                            else:
+                                self.result_callback(signal)
+                        except Exception as e:
+                            logger.error(f"âŒ Error calling result_callback: {str(e)}")
+                    
+                    # Only mark for removal if we successfully got the close price
+                    signals_to_remove.append(i)
+                else:
+                    logger.warning(f"âš ï¸ Failed to get close price for {asset}, will retry next cycle")
+        
+        # Remove processed signals in reverse order to maintain indices
+        for idx in reversed(signals_to_remove):
+            self.active_signals.pop(idx)
+    
+    def detect_candlestick_patterns(self, df):
+        """Detect candlestick patterns for enhanced signal generation"""
+        patterns = {
+            'hammer': 0,
+            'shooting_star': 0,
+            'bullish_engulfing': 0,
+            'bearish_engulfing': 0,
+            'doji': 0,
+            'pin_bar_bull': 0,
+            'pin_bar_bear': 0,
+            'three_white_soldiers': 0,
+            'three_black_crows': 0
+        }
+        
+        if len(df) < 4:
+            return patterns
+        
+        last = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        prev_3 = df.iloc[-4]
+        
+        body = abs(last['close'] - last['open'])
+        candle_range = last['high'] - last['low']
+        upper_wick = last['high'] - max(last['open'], last['close'])
+        lower_wick = min(last['open'], last['close']) - last['low']
+        
+        prev_body = abs(prev['close'] - prev['open'])
+        
+        if candle_range > 0 and lower_wick > body * 2 and upper_wick < body * 0.3 and last['close'] > last['open']:
+            patterns['hammer'] = 35
+        
+        if candle_range > 0 and upper_wick > body * 2 and lower_wick < body * 0.3 and last['close'] < last['open']:
+            patterns['shooting_star'] = 35
+        
+        if (prev['close'] < prev['open'] and
+            last['close'] > last['open'] and
+            last['open'] <= prev['close'] and
+            last['close'] >= prev['open']):
+            patterns['bullish_engulfing'] = 40
+        
+        if (prev['close'] > prev['open'] and
+            last['close'] < last['open'] and
+            last['open'] >= prev['close'] and
+            last['close'] <= prev['open']):
+            patterns['bearish_engulfing'] = 40
+        
+        if body < candle_range * 0.1 and candle_range > 0:
+            patterns['doji'] = 15
+        
+        if candle_range > 0 and lower_wick > candle_range * 0.6 and body < candle_range * 0.3:
+            patterns['pin_bar_bull'] = 30
+        
+        if candle_range > 0 and upper_wick > candle_range * 0.6 and body < candle_range * 0.3:
+            patterns['pin_bar_bear'] = 30
+        
+        if (prev_2['close'] > prev_2['open'] and
+            prev['close'] > prev['open'] and
+            last['close'] > last['open'] and
+            prev['close'] > prev_2['close'] and
+            last['close'] > prev['close']):
+            patterns['three_white_soldiers'] = 45
+        
+        if (prev_2['close'] < prev_2['open'] and
+            prev['close'] < prev['open'] and
+            last['close'] < last['open'] and
+            prev['close'] < prev_2['close'] and
+            last['close'] < prev['close']):
+            patterns['three_black_crows'] = 45
+        
+        return patterns
+    
+    def detect_order_blocks(self, df):
+        """Detect institutional order blocks - Enhanced for liquidation zones"""
+        order_blocks = {'bullish_ob': 0, 'bearish_ob': 0, 'strength': 0}
+        
+        if len(df) < 15:
+            return order_blocks
+        
+        recent = df.tail(15)
+        avg_range = (recent['high'] - recent['low']).mean()
+        
+        for i in range(-15, -1):
+            try:
+                curr = df.iloc[i]
+                next_candle = df.iloc[i + 1]
+                curr_range = curr['high'] - curr['low']
+                next_range = next_candle['high'] - next_candle['low']
+                
+                if (curr['close'] < curr['open'] and
+                    next_candle['close'] > next_candle['open'] and
+                    next_candle['close'] > curr['high']):
+                    
+                    if curr_range > avg_range * 1.5 or next_range > avg_range * 1.5:
+                        order_blocks['bullish_ob'] = 55
+                        order_blocks['strength'] = 2
+                    else:
+                        order_blocks['bullish_ob'] = 45
+                        order_blocks['strength'] = 1
+                    break
+                
+                if (curr['close'] > curr['open'] and
+                    next_candle['close'] < next_candle['open'] and
+                    next_candle['close'] < curr['low']):
+                    
+                    if curr_range > avg_range * 1.5 or next_range > avg_range * 1.5:
+                        order_blocks['bearish_ob'] = 55
+                        order_blocks['strength'] = 2
+                    else:
+                        order_blocks['bearish_ob'] = 45
+                        order_blocks['strength'] = 1
+                    break
+            except:
+                continue
+        
+        return order_blocks
+    
+    def detect_fair_value_gap(self, df):
+        """Detect Fair Value Gaps (FVG) - imbalance zones"""
+        fvg = {'bullish_fvg': 0, 'bearish_fvg': 0}
+        
+        if len(df) < 3:
+            return fvg
+        
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        
+        if prev_2['high'] < curr['low']:
+            gap_size = (curr['low'] - prev_2['high']) / prev_2['high']
+            if gap_size > 0.0005:
+                fvg['bullish_fvg'] = 35
+        
+        if prev_2['low'] > curr['high']:
+            gap_size = (prev_2['low'] - curr['high']) / curr['high']
+            if gap_size > 0.0005:
+                fvg['bearish_fvg'] = 35
+        
+        return fvg
+    
+    def detect_break_of_structure(self, df):
+        """Detect Break of Structure (BOS) and Market Structure Shift (MSS)"""
+        bos = {'bullish_bos': 0, 'bearish_bos': 0}
+        
+        if len(df) < 20:
+            return bos
+        
+        recent_highs = df['high'].tail(10)
+        recent_lows = df['low'].tail(10)
+        current_price = df.iloc[-1]['close']
+        
+        recent_high = recent_highs.max()
+        if current_price > recent_high * 1.0003:
+            bos['bullish_bos'] = 45
+        
+        recent_low = recent_lows.min()
+        if current_price < recent_low * 0.9997:
+            bos['bearish_bos'] = 45
+        
+        return bos
+    
+    def detect_liquidity_grab(self, df):
+        """Detect liquidity sweep/grab patterns - Enhanced for liquidation zones"""
+        liquidity = {'buy_liquidity_grab': 0, 'sell_liquidity_grab': 0, 'stop_hunt': False}
+        
+        if len(df) < 10:
+            return liquidity
+        
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        
+        recent_10 = df.tail(10)
+        highs = recent_10['high'].values
+        lows = recent_10['low'].values
+        
+        if len(lows) >= 3:
+            equal_lows = [l for l in lows[:-1] if abs(l - lows[-2]) / lows[-2] < 0.001]
+            
+            if len(equal_lows) >= 2:
+                min_eq_low = min(equal_lows)
+                
+                wick_below = curr['low'] < min_eq_low
+                strong_reversal = curr['close'] > curr['open'] and curr['close'] > prev['high']
+                long_lower_wick = (min(curr['open'], curr['close']) - curr['low']) > (curr['high'] - curr['low']) * 0.4
+                
+                if wick_below and strong_reversal:
+                    liquidity['buy_liquidity_grab'] = 65
+                    liquidity['stop_hunt'] = True
+                elif wick_below and long_lower_wick and curr['close'] > curr['open']:
+                    liquidity['buy_liquidity_grab'] = 55
+                    liquidity['stop_hunt'] = True
+        
+        if len(highs) >= 3:
+            equal_highs = [h for h in highs[:-1] if abs(h - highs[-2]) / highs[-2] < 0.001]
+            
+            if len(equal_highs) >= 2:
+                max_eq_high = max(equal_highs)
+                
+                wick_above = curr['high'] > max_eq_high
+                strong_reversal = curr['close'] < curr['open'] and curr['close'] < prev['low']
+                long_upper_wick = (curr['high'] - max(curr['open'], curr['close'])) > (curr['high'] - curr['low']) * 0.4
+                
+                if wick_above and strong_reversal:
+                    liquidity['sell_liquidity_grab'] = 65
+                    liquidity['stop_hunt'] = True
+                elif wick_above and long_upper_wick and curr['close'] < curr['open']:
+                    liquidity['sell_liquidity_grab'] = 55
+                    liquidity['stop_hunt'] = True
+        
+        return liquidity
+    
+    def detect_support_resistance_flip(self, df):
+        """Detect support becoming resistance and vice versa"""
+        sr_flip = {'support_to_resistance': 0, 'resistance_to_support': 0}
+        
+        if len(df) < 15:
+            return sr_flip
+        
+        curr_price = df.iloc[-1]['close']
+        prev_price = df.iloc[-2]['close']
+        
+        recent_data = df.tail(15)
+        pivot_highs = recent_data.nlargest(3, 'high')['high'].mean()
+        pivot_lows = recent_data.nsmallest(3, 'low')['low'].mean()
+        
+        if prev_price < pivot_highs and curr_price > pivot_highs:
+            sr_flip['resistance_to_support'] = 35
+        
+        if prev_price > pivot_lows and curr_price < pivot_lows:
+            sr_flip['support_to_resistance'] = 35
+        
+        return sr_flip
+    
+    def detect_power_of_three(self, df):
+        """Detect Power of Three pattern: Accumulation â†’ Manipulation â†’ Expansion"""
+        pot = {'bullish_pot': 0, 'bearish_pot': 0}
+        
+        if len(df) < 10:
+            return pot
+        
+        recent = df.tail(10)
+        
+        volatility = recent['high'] - recent['low']
+        avg_volatility = volatility.mean()
+        
+        last_3 = df.tail(3)
+        
+        if (volatility.iloc[-4:-1].mean() < avg_volatility * 0.7 and
+            last_3.iloc[1]['low'] < last_3.iloc[0]['low'] and
+            last_3.iloc[2]['close'] > last_3.iloc[0]['high']):
+            pot['bullish_pot'] = 55
+        
+        if (volatility.iloc[-4:-1].mean() < avg_volatility * 0.7 and
+            last_3.iloc[1]['high'] > last_3.iloc[0]['high'] and
+            last_3.iloc[2]['close'] < last_3.iloc[0]['low']):
+            pot['bearish_pot'] = 55
+        
+        return pot
+    
+    def detect_institutional_candle(self, df):
+        """Detect large institutional candles with significant volume/range"""
+        inst = {'bullish_inst': 0, 'bearish_inst': 0}
+        
+        if len(df) < 20:
+            return inst
+        
+        curr = df.iloc[-1]
+        avg_range = (df['high'] - df['low']).tail(20).mean()
+        curr_range = curr['high'] - curr['low']
+        
+        if curr_range > avg_range * 2:
+            if curr['close'] > curr['open']:
+                inst['bullish_inst'] = 40
+            else:
+                inst['bearish_inst'] = 40
+        
+        return inst
+    
+    def detect_double_top_bottom(self, df):
+        """Detect Double Top and Double Bottom reversal patterns"""
+        patterns = {'double_top': 0, 'double_bottom': 0}
+        
+        if len(df) < 20:
+            return patterns
+        
+        recent = df.tail(20)
+        highs = recent['high'].values
+        lows = recent['low'].values
+        current_price = df.iloc[-1]['close']
+        
+        peaks = []
+        for i in range(2, len(highs) - 2):
+            if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1] and highs[i] > highs[i+2]:
+                peaks.append((i, highs[i]))
+        
+        if len(peaks) >= 2:
+            last_two_peaks = peaks[-2:]
+            if abs(last_two_peaks[0][1] - last_two_peaks[1][1]) / last_two_peaks[0][1] < 0.002:
+                middle_low = min(lows[last_two_peaks[0][0]:last_two_peaks[1][0]])
+                if current_price < middle_low:
+                    patterns['double_top'] = 45
+        
+        troughs = []
+        for i in range(2, len(lows) - 2):
+            if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1] and lows[i] < lows[i+2]:
+                troughs.append((i, lows[i]))
+        
+        if len(troughs) >= 2:
+            last_two_troughs = troughs[-2:]
+            if abs(last_two_troughs[0][1] - last_two_troughs[1][1]) / last_two_troughs[0][1] < 0.002:
+                middle_high = max(highs[last_two_troughs[0][0]:last_two_troughs[1][0]])
+                if current_price > middle_high:
+                    patterns['double_bottom'] = 45
+        
+        return patterns
+    
+    def detect_candle_trap(self, df):
+        """Detect Candle Trap Pattern (fake breakout followed by reversal)"""
+        trap = {'bullish_trap': 0, 'bearish_trap': 0}
+        
+        if len(df) < 10:
+            return trap
+        
+        recent = df.tail(10)
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        
+        recent_high = recent['high'].iloc[:-1].max()
+        recent_low = recent['low'].iloc[:-1].min()
+        
+        if (prev['close'] < recent_low and
+            curr['close'] > prev['open'] and
+            curr['close'] > recent_low):
+            trap['bullish_trap'] = 40
+        
+        if (prev['close'] > recent_high and
+            curr['close'] < prev['open'] and
+            curr['close'] < recent_high):
+            trap['bearish_trap'] = 40
+        
+        return trap
+    
+    def detect_exhaustion_patterns(self, df):
+        """Detect M1/M2 and W1/W2 exhaustion patterns"""
+        exhaustion = {
+            'm1': 0, 'm2': 0,
+            'w1': 0, 'w2': 0,
+            'pattern_type': None
+        }
+        
+        if len(df) < 25:
+            return exhaustion
+        
+        recent = df.tail(25)
+        curr = df.iloc[-1]
+        
+        highs = []
+        lows = []
+        
+        for i in range(2, len(recent) - 2):
+            if (recent.iloc[i]['high'] > recent.iloc[i-1]['high'] and 
+                recent.iloc[i]['high'] > recent.iloc[i-2]['high'] and
+                recent.iloc[i]['high'] > recent.iloc[i+1]['high'] and 
+                recent.iloc[i]['high'] > recent.iloc[i+2]['high']):
+                highs.append((i, recent.iloc[i]['high']))
+            
+            if (recent.iloc[i]['low'] < recent.iloc[i-1]['low'] and 
+                recent.iloc[i]['low'] < recent.iloc[i-2]['low'] and
+                recent.iloc[i]['low'] < recent.iloc[i+1]['low'] and 
+                recent.iloc[i]['low'] < recent.iloc[i+2]['low']):
+                lows.append((i, recent.iloc[i]['low']))
+        
+        if len(highs) >= 2 and len(lows) >= 1:
+            if highs[-1][1] < highs[-2][1]:
+                if curr['close'] > recent.iloc[0]['close']:
+                    exhaustion['m1'] = 50
+                    exhaustion['pattern_type'] = 'M1'
+                    
+   import asyncio
+import os
+from datetime import datetime
+from dotenv import load_dotenv
+from pyquotex.stable_api import Quotex
+import pandas as pd
+import numpy as np
+from ta.momentum import RSIIndicator, StochasticOscillator
+from ta.trend import EMAIndicator, MACD, ADXIndicator, SMAIndicator, PSARIndicator
+from ta.volatility import BollingerBands, AverageTrueRange
+from telegram import Bot, Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.error import TelegramError
+import logging
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend
+import matplotlib.pyplot as plt
+from io import BytesIO
+
+# Load environment variables from .env file if it exists
+load_dotenv(override=False)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+class QuotexSignalsBot:
+    def __init__(self):
+        self.quotex_email = os.getenv('QUOTEX_EMAIL')
+        self.quotex_password = os.getenv('QUOTEX_PASSWORD')
+        self.telegram_bot_token = os.getenv('TELEGRAM_BOT_TOKEN')
+        
+        if not all([self.quotex_email, self.quotex_password, self.telegram_bot_token]):
+            raise ValueError("Missing required environment variables. Please check your .env file.")
+        
+        self.client = None
+        self.telegram_bot = None
+        self.telegram_app = None
+        self.active_users = {}  # Dictionary to track active users and their settings
+        self.broadcast_enabled = True  # For channel broadcasting
+        self.broadcast_channels = []  # List of channel IDs to broadcast to
+        self.all_assets = ['USDARS_otc', 'USDBRL_otc', 'USDMXN_otc', 'NZDJPY_otc', 'USDCAD_otc']
+        self.timeframe = 60
+        self.signal_history = []
+        self.special_signal_history = []
+        self.min_payout = 80  # Minimum payout percentage
+        self.max_payout = 98  # Maximum payout percentage
+        self.active_signals = []  # Track signals to check results
+        self.signal_counter = 0  # Counter to track when to send special signals
+        self.pair_last_send_time = {}  # Track when each pair last sent a signal
+        self.pair_cooldown_minutes = 3  # Don't send same pair for 3 minutes
+        self.user_signal_results = {}  # Track signal results per user: {user_id: [{signal_data, result}]}
+        
+    async def connect_quotex(self):
+        """Connect to Quotex account"""
+        try:
+            self.client = Quotex(
+                email=self.quotex_email,
+                password=self.quotex_password,
+                lang="en"
+            )
+            
+            check, reason = await self.client.connect()
+            
+            if check:
+                logger.info("âœ… Successfully connected to Quotex")
+                return True
+            else:
+                logger.error(f"âŒ Failed to connect to Quotex: {reason}")
+                return False
+                
+        except Exception as e:
+            error_msg = str(e)
+            logger.error(f"âŒ Quotex connection error: {error_msg}")
+            
+            if "Login failed" in error_msg:
+                logger.error("ðŸ“§ Please verify your Quotex credentials are correct:")
+                logger.error(f"   - Email: {self.quotex_email}")
+                logger.error("   - Check QUOTEX_PASSWORD in Secrets")
+                logger.error("   - Ensure 2FA is disabled or you can enter the PIN code")
+                logger.error("   - Try logging in manually at https://qxbroker.com to verify")
+            
+            return False
+    
+    def detect_candlestick_patterns(self, df):
+        """Detect candlestick patterns for enhanced signal generation"""
+        patterns = {
+            'hammer': 0,
+            'shooting_star': 0,
+            'bullish_engulfing': 0,
+            'bearish_engulfing': 0,
+            'doji': 0,
+            'pin_bar_bull': 0,
+            'pin_bar_bear': 0,
+            'three_white_soldiers': 0,
+            'three_black_crows': 0
+        }
+        
+        if len(df) < 4:
+            return patterns
+        
+        last = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        prev_3 = df.iloc[-4]
+        
+        body = abs(last['close'] - last['open'])
+        candle_range = last['high'] - last['low']
+        upper_wick = last['high'] - max(last['open'], last['close'])
+        lower_wick = min(last['open'], last['close']) - last['low']
+        
+        prev_body = abs(prev['close'] - prev['open'])
+        
+        # Hammer Pattern (Bullish reversal at support)
+        if candle_range > 0 and lower_wick > body * 2 and upper_wick < body * 0.3 and last['close'] > last['open']:
+            patterns['hammer'] = 35
+        
+        # Shooting Star Pattern (Bearish reversal at resistance)
+        if candle_range > 0 and upper_wick > body * 2 and lower_wick < body * 0.3 and last['close'] < last['open']:
+            patterns['shooting_star'] = 35
+        
+        # Bullish Engulfing
+        if (prev['close'] < prev['open'] and  # Previous candle bearish
+            last['close'] > last['open'] and  # Current candle bullish
+            last['open'] <= prev['close'] and  # Opens at or below prev close
+            last['close'] >= prev['open']):    # Closes at or above prev open
+            patterns['bullish_engulfing'] = 40
+        
+        # Bearish Engulfing
+        if (prev['close'] > prev['open'] and  # Previous candle bullish
+            last['close'] < last['open'] and  # Current candle bearish
+            last['open'] >= prev['close'] and  # Opens at or above prev close
+            last['close'] <= prev['open']):    # Closes at or below prev open
+            patterns['bearish_engulfing'] = 40
+        
+        # Doji (Indecision)
+        if body < candle_range * 0.1 and candle_range > 0:
+            patterns['doji'] = 15
+        
+        # Pin Bar Bullish (Long lower wick)
+        if candle_range > 0 and lower_wick > candle_range * 0.6 and body < candle_range * 0.3:
+            patterns['pin_bar_bull'] = 30
+        
+        # Pin Bar Bearish (Long upper wick)
+        if candle_range > 0 and upper_wick > candle_range * 0.6 and body < candle_range * 0.3:
+            patterns['pin_bar_bear'] = 30
+        
+        # Three White Soldiers (Strong bullish)
+        if (prev_2['close'] > prev_2['open'] and
+            prev['close'] > prev['open'] and
+            last['close'] > last['open'] and
+            prev['close'] > prev_2['close'] and
+            last['close'] > prev['close']):
+            patterns['three_white_soldiers'] = 45
+        
+        # Three Black Crows (Strong bearish)
+        if (prev_2['close'] < prev_2['open'] and
+            prev['close'] < prev['open'] and
+            last['close'] < last['open'] and
+            prev['close'] < prev_2['close'] and
+            last['close'] < prev['close']):
+            patterns['three_black_crows'] = 45
+        
+        return patterns
+    
+    def detect_order_blocks(self, df):
+        """Detect institutional order blocks - Enhanced for liquidation zones"""
+        order_blocks = {'bullish_ob': 0, 'bearish_ob': 0, 'strength': 0}
+        
+        if len(df) < 15:
+            return order_blocks
+        
+        recent = df.tail(15)
+        avg_range = (recent['high'] - recent['low']).mean()
+        
+        for i in range(-15, -1):
+            try:
+                curr = df.iloc[i]
+                next_candle = df.iloc[i + 1]
+                curr_range = curr['high'] - curr['low']
+                next_range = next_candle['high'] - next_candle['low']
+                
+                # ENHANCED: Bullish Order Block with volume/range analysis
+                if (curr['close'] < curr['open'] and  # Bearish candle
+                    next_candle['close'] > next_candle['open'] and  # Bullish candle
+                    next_candle['close'] > curr['high']):  # Break above
+                    
+                    # Stronger signal if large candles (institutional activity)
+                    if curr_range > avg_range * 1.5 or next_range > avg_range * 1.5:
+                        order_blocks['bullish_ob'] = 55  # Increased from 40
+                        order_blocks['strength'] = 2
+                    else:
+                        order_blocks['bullish_ob'] = 45
+                        order_blocks['strength'] = 1
+                    break
+                
+                # ENHANCED: Bearish Order Block with volume/range analysis
+                if (curr['close'] > curr['open'] and  # Bullish candle
+                    next_candle['close'] < next_candle['open'] and  # Bearish candle
+                    next_candle['close'] < curr['low']):  # Break below
+                    
+                    # Stronger signal if large candles (institutional activity)
+                    if curr_range > avg_range * 1.5 or next_range > avg_range * 1.5:
+                        order_blocks['bearish_ob'] = 55  # Increased from 40
+                        order_blocks['strength'] = 2
+                    else:
+                        order_blocks['bearish_ob'] = 45
+                        order_blocks['strength'] = 1
+                    break
+            except:
+                continue
+        
+        return order_blocks
+    
+    def detect_fair_value_gap(self, df):
+        """Detect Fair Value Gaps (FVG) - imbalance zones"""
+        fvg = {'bullish_fvg': 0, 'bearish_fvg': 0}
+        
+        if len(df) < 3:
+            return fvg
+        
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        
+        # Bullish FVG: Gap between prev_2 high and curr low
+        if prev_2['high'] < curr['low']:
+            gap_size = (curr['low'] - prev_2['high']) / prev_2['high']
+            if gap_size > 0.0005:  # Significant gap
+                fvg['bullish_fvg'] = 35
+        
+        # Bearish FVG: Gap between prev_2 low and curr high
+        if prev_2['low'] > curr['high']:
+            gap_size = (prev_2['low'] - curr['high']) / curr['high']
+            if gap_size > 0.0005:
+                fvg['bearish_fvg'] = 35
+        
+        return fvg
+    
+    def detect_break_of_structure(self, df):
+        """Detect Break of Structure (BOS) and Market Structure Shift (MSS)"""
+        bos = {'bullish_bos': 0, 'bearish_bos': 0}
+        
+        if len(df) < 20:
+            return bos
+        
+        recent_highs = df['high'].tail(10)
+        recent_lows = df['low'].tail(10)
+        current_price = df.iloc[-1]['close']
+        
+        # Bullish BOS: Price breaks above recent high
+        recent_high = recent_highs.max()
+        if current_price > recent_high * 1.0003:  # Break with momentum
+            bos['bullish_bos'] = 45
+        
+        # Bearish BOS: Price breaks below recent low
+        recent_low = recent_lows.min()
+        if current_price < recent_low * 0.9997:  # Break with momentum
+            bos['bearish_bos'] = 45
+        
+        return bos
+    
+    def detect_liquidity_grab(self, df):
+        """Detect liquidity sweep/grab patterns - Enhanced for liquidation zones"""
+        liquidity = {'buy_liquidity_grab': 0, 'sell_liquidity_grab': 0, 'stop_hunt': False}
+        
+        if len(df) < 10:
+            return liquidity
+        
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        
+        # Check for equal highs/lows (liquidity pools) - Extended lookback
+        recent_10 = df.tail(10)
+        highs = recent_10['high'].values
+        lows = recent_10['low'].values
+        
+        # ENHANCED: Bullish liquidity grab with wick analysis
+        if len(lows) >= 3:
+            # Find recent equal lows (stop loss clusters)
+            equal_lows = [l for l in lows[:-1] if abs(l - lows[-2]) / lows[-2] < 0.001]
+            
+            if len(equal_lows) >= 2:
+                min_eq_low = min(equal_lows)
+                
+                # Strong liquidity sweep: Break below with long wick, then close above
+                wick_below = curr['low'] < min_eq_low
+                strong_reversal = curr['close'] > curr['open'] and curr['close'] > prev['high']
+                long_lower_wick = (min(curr['open'], curr['close']) - curr['low']) > (curr['high'] - curr['low']) * 0.4
+                
+                if wick_below and strong_reversal:
+                    liquidity['buy_liquidity_grab'] = 65  # Increased from 50
+                    liquidity['stop_hunt'] = True
+                elif wick_below and long_lower_wick and curr['close'] > curr['open']:
+                    liquidity['buy_liquidity_grab'] = 55
+                    liquidity['stop_hunt'] = True
+        
+        # ENHANCED: Bearish liquidity grab with wick analysis
+        if len(highs) >= 3:
+            # Find recent equal highs (stop loss clusters)
+            equal_highs = [h for h in highs[:-1] if abs(h - highs[-2]) / highs[-2] < 0.001]
+            
+            if len(equal_highs) >= 2:
+                max_eq_high = max(equal_highs)
+                
+                # Strong liquidity sweep: Break above with long wick, then close below
+                wick_above = curr['high'] > max_eq_high
+                strong_reversal = curr['close'] < curr['open'] and curr['close'] < prev['low']
+                long_upper_wick = (curr['high'] - max(curr['open'], curr['close'])) > (curr['high'] - curr['low']) * 0.4
+                
+                if wick_above and strong_reversal:
+                    liquidity['sell_liquidity_grab'] = 65  # Increased from 50
+                    liquidity['stop_hunt'] = True
+                elif wick_above and long_upper_wick and curr['close'] < curr['open']:
+                    liquidity['sell_liquidity_grab'] = 55
+                    liquidity['stop_hunt'] = True
+        
+        return liquidity
+    
+    def detect_support_resistance_flip(self, df):
+        """Detect support becoming resistance and vice versa"""
+        sr_flip = {'support_to_resistance': 0, 'resistance_to_support': 0}
+        
+        if len(df) < 15:
+            return sr_flip
+        
+        curr_price = df.iloc[-1]['close']
+        prev_price = df.iloc[-2]['close']
+        
+        # Find previous support/resistance zones
+        recent_data = df.tail(15)
+        pivot_highs = recent_data.nlargest(3, 'high')['high'].mean()
+        pivot_lows = recent_data.nsmallest(3, 'low')['low'].mean()
+        
+        # Resistance to Support: Price was below, now breaking above and holding
+        if prev_price < pivot_highs and curr_price > pivot_highs:
+            sr_flip['resistance_to_support'] = 35
+        
+        # Support to Resistance: Price was above, now breaking below and holding
+        if prev_price > pivot_lows and curr_price < pivot_lows:
+            sr_flip['support_to_resistance'] = 35
+        
+        return sr_flip
+    
+    def detect_power_of_three(self, df):
+        """Detect Power of Three pattern: Accumulation â†’ Manipulation â†’ Expansion"""
+        pot = {'bullish_pot': 0, 'bearish_pot': 0}
+        
+        if len(df) < 10:
+            return pot
+        
+        recent = df.tail(10)
+        
+        # Look for consolidation (accumulation), fake move (manipulation), then strong move (expansion)
+        volatility = recent['high'] - recent['low']
+        avg_volatility = volatility.mean()
+        
+        last_3 = df.tail(3)
+        
+        # Bullish POT: Low volatility â†’ downward spike â†’ strong upward move
+        if (volatility.iloc[-4:-1].mean() < avg_volatility * 0.7 and  # Accumulation (low volatility)
+            last_3.iloc[1]['low'] < last_3.iloc[0]['low'] and  # Manipulation (downward spike)
+            last_3.iloc[2]['close'] > last_3.iloc[0]['high']):  # Expansion (strong up move)
+            pot['bullish_pot'] = 55
+        
+        # Bearish POT: Low volatility â†’ upward spike â†’ strong downward move
+        if (volatility.iloc[-4:-1].mean() < avg_volatility * 0.7 and
+            last_3.iloc[1]['high'] > last_3.iloc[0]['high'] and
+            last_3.iloc[2]['close'] < last_3.iloc[0]['low']):
+            pot['bearish_pot'] = 55
+        
+        return pot
+    
+    def detect_institutional_candle(self, df):
+        """Detect large institutional candles with significant volume/range"""
+        inst = {'bullish_inst': 0, 'bearish_inst': 0}
+        
+        if len(df) < 20:
+            return inst
+        
+        curr = df.iloc[-1]
+        avg_range = (df['high'] - df['low']).tail(20).mean()
+        curr_range = curr['high'] - curr['low']
+        
+        # Institutional candle: 2x average range
+        if curr_range > avg_range * 2:
+            if curr['close'] > curr['open']:  # Bullish
+                inst['bullish_inst'] = 40
+            else:  # Bearish
+                inst['bearish_inst'] = 40
+        
+        return inst
+    
+    def detect_double_top_bottom(self, df):
+        """Detect Double Top and Double Bottom reversal patterns"""
+        patterns = {'double_top': 0, 'double_bottom': 0}
+        
+        if len(df) < 20:
+            return patterns
+        
+        recent = df.tail(20)
+        highs = recent['high'].values
+        lows = recent['low'].values
+        current_price = df.iloc[-1]['close']
+        
+        # Double Top: Two peaks at similar levels followed by breakdown
+        peaks = []
+        for i in range(2, len(highs) - 2):
+            if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1] and highs[i] > highs[i+2]:
+                peaks.append((i, highs[i]))
+        
+        if len(peaks) >= 2:
+            last_two_peaks = peaks[-2:]
+            if abs(last_two_peaks[0][1] - last_two_peaks[1][1]) / last_two_peaks[0][1] < 0.002:
+                middle_low = min(lows[last_two_peaks[0][0]:last_two_peaks[1][0]])
+                if current_price < middle_low:
+                    patterns['double_top'] = 45
+        
+        # Double Bottom: Two troughs at similar levels followed by breakout
+        troughs = []
+        for i in range(2, len(lows) - 2):
+            if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1] and lows[i] < lows[i+2]:
+                troughs.append((i, lows[i]))
+        
+        if len(troughs) >= 2:
+            last_two_troughs = troughs[-2:]
+            if abs(last_two_troughs[0][1] - last_two_troughs[1][1]) / last_two_troughs[0][1] < 0.002:
+                middle_high = max(highs[last_two_troughs[0][0]:last_two_troughs[1][0]])
+                if current_price > middle_high:
+                    patterns['double_bottom'] = 45
+        
+        return patterns
+    
+    def detect_candle_trap(self, df):
+        """Detect Candle Trap Pattern (fake breakout followed by reversal)"""
+        trap = {'bullish_trap': 0, 'bearish_trap': 0}
+        
+        if len(df) < 10:
+            return trap
+        
+        recent = df.tail(10)
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
+        prev_2 = df.iloc[-3]
+        
+        recent_high = recent['high'].iloc[:-1].max()
+        recent_low = recent['low'].iloc[:-1].min()
+        
+        # Bullish Trap (Bearish fake breakout reversed): Break below support then close above
+        if (prev['close'] < recent_low and  # Fake breakdown
+            curr['close'] > prev['open'] and  # Strong reversal up
+            curr['close'] > recent_low):
+            trap['bullish_trap'] = 40
+        
+        # Bearish Trap (Bullish fake breakout reversed): Break above resistance then close below
+        if (prev['close'] > recent_high and  # Fake breakout
+            curr['close'] < prev['open'] and  # Strong reversal down
+            curr['close'] < recent_high):
+            trap['bearish_trap'] = 40
+        
+        return trap
+    
+    def detect_exhaustion_patterns(self, df):
+        """
+        Detect M1/M2 and W1/W2 exhaustion patterns
+        M1/M2 = Bearish exhaustion (downtrend pullbacks in uptrend)
+        W1/W2 = Bullish exhaustion (uptrend pullbacks in downtrend)
+        """
+        exhaustion = {
+            'm1': 0, 'm2': 0,  # Bearish exhaustion
+            'w1': 0, 'w2':import asyncio
+import os
+from datetime import datetime, timedelta, timezone
+import logging
+import pandas as pd
+import numpy as np
+from dotenv import load_dotenv
+from pyquotex.stable_api import Quotex
+
+load_dotenv(override=False)
+
+UTC_PLUS_6 = timezone(timedelta(hours=6))
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'))
+
+class QuotexSignalsBot:
+    """A completed QuotexSignalsBot adapted from your snippet.
+    This class focuses on fetching candles, producing 3-candle predictions, and
+    broadcasting using an injected broadcaster coroutine `self.broadcaster(msg)`.
+    """
+    def __init__(self, broadcaster=None, signal_callback=None, result_callback=None):
+        self.quotex_email = os.getenv('QUOTEX_EMAIL')
+        self.quotex_password = os.getenv('QUOTEX_PASSWORD')
+        if not all([self.quotex_email, self.quotex_password]):
+            raise ValueError("Missing required environment variables: QUOTEX_EMAIL/QUOTEX_PASSWORD")
+
+        self.client = None
+        self.signal_callback = signal_callback
+        self.result_callback = result_callback
+        self.broadcaster = broadcaster
+
+        # default assets (match your .env ASSETS if you change it)
+        assets_env = os.getenv('ASSETS')
+        if assets_env:
+            self.all_assets = [a.strip() for a in assets_env.split(',') if a.strip()]
+        else:
+            self.all_assets = ['USDARS_otc', 'USDBRL_otc', 'USDMXN_otc', 'NZDJPY_otc', 'USDCAD_otc']
+
+        self.timeframe = int(os.getenv('TIMEFRAME', '60'))
+        self.poll_interval = float(os.getenv('POLL_INTERVAL', '5'))
+        self.min_payout = int(os.getenv('MIN_PAYOUT', '80'))
+        self.max_payout = int(os.getenv('MAX_PAYOUT', '98'))
+
+    async def connect_quotex(self):
+        try:
+            self.client = Quotex(email=self.quotex_email, password=self.quotex_password, lang='en')
+            check, reason = await self.client.connect()
+            if check:
+                logger.info('âœ… Successfully connected to Quotex')
+                return True
+            else:
+                logger.error(f'âŒ Failed to connect to Quotex: {reason}')
+                return False
+        except Exception as e:
+            logger.exception('âŒ Quotex connection error')
+            return False
+
+    async def get_candles(self, asset: str, duration: int = None, count: int = 200):
+        """Fetch recent candles for an asset and return a pandas DataFrame.
+        - duration (optional): timeframe in seconds or minutes depending on API.
+        - count: number of candles to fetch.
+
+        This function expects pyquotex client to provide `get_candles` or similar.
+        Adjust according to the actual pyquotex API (names/params).
+        """
+        try:
+            if duration is None:
+                duration = self.timeframe
+
+            # pyquotex stable_api typical method: get_candles(asset, timeframe, count)
+            # This may vary â€” adapt to your installed pyquotex.
+            raw = await self.client.get_candles(asset, timeframe=duration, count=count)
+            if not raw:
+                return None
+
+            df = pd.DataFrame(raw)
+            # Ensure standard columns: timestamp, open, high, low, close, volume
+            # If timestamp is ms, convert; adapt to API format
+            if 'timestamp' in df.columns:
+                df['timestamp'] = pd.to_datetime(df['timestamp'], unit='s')
+            elif 'time' in df.columns:
+                df['timestamp'] = pd.to_datetime(df['time'], unit='s')
+            df = df.rename(columns=lambda x: x.lower())
+
+            # normalize expected columns
+            for col in ['open','high','low','close','volume']:
+                if col not in df.columns:
+                    df[col] = np.nan
+
+            df = df[['timestamp','open','high','low','close','volume']]
+            df = df.sort_values('timestamp').reset_index(drop=True)
+            return df
+        except Exception:
+            logger.exception(f'Failed to get candles for {asset}')
+            return None
+
+    async def get_current_price(self, asset: str):
+        df = await self.get_candles(asset, duration=self.timeframe, count=3)
+        if df is None or df.empty:
+            return None
+        return float(df.iloc[-1]['close'])
+
+    async def publish_prediction(self, asset: str, preds: list):
+        if not self.broadcaster:
+            return
+        msg = {
+            'type': 'prediction',
+            'asset': asset,
+            'generated_at': datetime.utcnow().isoformat() + 'Z',
+            'predicted': preds
+        }
+        try:
+            await self.broadcaster(msg)
+        except Exception:
+            logger.exception('Failed to broadcast prediction')
+
+    async def run(self):
+        connected = await self.connect_quotex()
+        if not connected:
+            logger.error('Could not connect to Quotex, exiting run loop')
+            return
+
+        while True:
+            try:
+                for asset in self.all_assets:
+                    df = await self.get_candles(asset, duration=self.timeframe, count=240)
+                    if df is None or df.empty:
+                        continue
+
+                    # import local utils to avoid circular import when packaging
+                    from .utils import predict_next_n_candles
+                    preds = predict_next_n_candles(df, n=3)
+
+                    # publish
+                    await self.publish_prediction(asset, preds)
+
+                await asyncio.sleep(self.poll_interval)
+            except Exception:
+                logger.exception('Error in bot run loop')
+                await asyncio.sleep(self.poll_interval)
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LinearRegression
+
+
+def predict_next_n_candles(df: pd.DataFrame, n: int = 3, lookback: int = 24):
+    """Deterministic short-horizon predictor using linear regression + ATR cap.
+
+    Returns a list of dicts: [{'timestamp':..., 'open':..., 'high':..., 'low':..., 'close':...}, ...]
+    Note: df is expected sorted ascending by timestamp.
+    """
+    if len(df) < 6:
+        # not enough data â€” fallback: repeat last candle
+        last = df.iloc[-1]
+        return [
+            {
+                'open': float(last['close']),
+                'high': float(last['close']),
+                'low': float(last['close']),
+                'close': float(last['close'])
+            }
+            for _ in range(n)
+        ]
+
+    close_arr = df['close'].astype(float).values
+    lookback = min(lookback, len(close_arr))
+    y = close_arr[-lookback:]
+    X = np.arange(len(y)).reshape(-1, 1)
+    model = LinearRegression().fit(X, y)
+    r2 = model.score(X, y)
+
+    avg_range = (df['high'].astype(float) - df['low'].astype(float)).tail(20).mean()
+    if np.isnan(avg_range) or avg_range == 0:
+        avg_range = (max(y) - min(y)) * 0.5 if len(y) >= 2 else 0.0001
+
+    last_close = float(close_arr[-1])
+    preds = []
+    for i in range(1, n + 1):
+        t = np.array([[len(y) - 1 + i]])
+        p_close = float(model.predict(t))
+
+        # momentum adjustment: small shift proportional to last slope and r2
+        slope = model.coef_[0]
+        adj = slope * 0.5 * (r2 if r2 > 0 else 0)
+        p_close = p_close + adj * i
+
+        # cap movement by recent volatility (ATR-like)
+        cap = float(avg_range * (1.5))
+        if abs(p_close - last_close) > cap:
+            p_close = last_close + np.sign(p_close - last_close) * cap
+
+        high = max(last_close, p_close) + abs(p_close - last_close) * 0.6 + avg_range * 0.2
+        low = min(last_close, p_close) - abs(p_close - last_close) * 0.6 - avg_range * 0.2
+        open_ = last_close
+
+        preds.append({'open': float(open_), 'high': float(high), 'low': float(low), 'close': float(p_close), 'confidence': float(max(0.0, min(1.0, r2)))})
+        last_close = p_close
+    return preds
+
+
+def plot_candles_with_predictions(df, preds, asset_name='asset'):
+    import matplotlib.pyplot as plt
+    from io import BytesIO
+
+    fig, ax = plt.subplots(figsize=(8,4))
+
+    # Plot last 50 candles as simple lines (no fancy candlestick lib)
+    recent = df.tail(50)
+    times = recent['timestamp'] if 'timestamp' in recent.columns else recent.index
+    closes = recent['close'].astype(float)
+    ax.plot(times, closes)
+
+    # predicted points: plot their close as dashed line continuing
+    last_time = times.iloc[-1]
+    # create artificial times for predicted candles
+    pred_times = [last_time + pd.Timedelta(seconds=(i+1)*df['timestamp'].diff().median().total_seconds()) for i in range(len(preds))]
+    pred_closes = [p['close'] for p in preds]
+    ax.plot(pred_times, pred_closes, linestyle='--')
+
+    ax.set_title(f'{asset_name} - last close + predictions')
+    ax.set_xlabel('time')
+    ax.set_ylabel('price')
+
+    bio = BytesIO()
+    fig.tight_layout()
+    fig.savefig(bio, format='png')
+    bio.seek(0)
+    plt.close(fig)
+    return bio
+import asyncio
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+import logging
+import os
+from .bot import QuotexSignalsBot
+
+logger = logging.getLogger(__name__)
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# in-memory set of websockets
+clients = set()
+
+async def broadcast(msg: dict):
+    to_remove = []
+    for ws in list(clients):
+        try:
+            await ws.send_json(msg)
+        except Exception:
+            to_remove.append(ws)
+    for r in to_remove:
+        try:
+            clients.remove(r)
+        except Exception:
+            pass
+
+@app.websocket('/ws')
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    clients.add(ws)
+    try:
+        while True:
+            # keep connection alive; optionally receive pings
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        clients.remove(ws)
+    except Exception:
+        try:
+            clients.remove(ws)
+        except Exception:
+            pass
+
+@app.on_event('startup')
+async def startup_event():
+    # start the Quotex bot in background
+    logger.info('Starting QuotexSignalsBot...')
+    bot = QuotexSignalsBot(broadcaster=broadcast)
+    asyncio.create_task(bot.run())
+
+@app.get('/')
+async def root():
+    return {'status':'ok', 'timestamp': asyncio.get_event_loop().time()}
+fastapi
+uvicorn[standard]
+python-dotenv
+pandas
+numpy
+scikit-learn
+pyquotex
+matplotlib
+python-multipartimport asyncio
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+import logging
+import os
+from .bot import QuotexSignalsBot
+
+logger = logging.getLogger(__name__)
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# in-memory set of websockets
+clients = set()
+
+async def broadcast(msg: dict):
+    to_remove = []
+    for ws in list(clients):
+        try:
+            await ws.send_json(msg)
+        except Exception:
+            to_remove.append(ws)
+    for r in to_remove:
+        try:
+            clients.remove(r)
+        except Exception:
+            pass
+
+@app.websocket('/ws')
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    clients.add(ws)
+    try:
+        while True:
+            # keep connection alive; optionally receive pings
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        clients.remove(ws)
+    except Exception:
+        try:
+            clients.remove(ws)
+        except Exception:
+            pass
+
+@app.on_event('startup')
+async def startup_event():
+    # start the Quotex bot in background
+    logger.info('Starting QuotexSignalsBot...')
+    bot = QuotexSignalsBot(broadcaster=broadcast)
+    asyncio.create_task(bot.run())
+
+@app.get('/')
+async def root():
+    return {'status':'ok', 'timestamp': asyncio.get_event_loop().time()}import asyncio
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+import logging
+import os
+from .bot import QuotexSignalsBot
+
+logger = logging.getLogger(__name__)
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# in-memory set of websockets
+clients = set()
+
+async def broadcast(msg: dict):
+    to_remove = []
+    for ws in list(clients):
+        try:
+            await ws.send_json(msg)
+        except Exception:
+            to_remove.append(ws)
+    for r in to_remove:
+        try:
+            clients.remove(r)
+        except Exception:
+            pass
+
+@app.websocket('/ws')
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    clients.add(ws)
+    try:
+        while True:
+            # keep connection alive; optionally receive pings
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        clients.remove(ws)
+    except Exception:
+        try:
+            clients.remove(ws)
+        except Exception:
+            pass
+
+@app.on_event('startup')
+async def startup_event():
+    # start the Quotex bot in background
+    logger.info('Starting QuotexSignalsBot...')
+    bot = QuotexSignalsBot(broadcaster=broadcast)
+    asyncio.create_task(bot.run())
+
+@app.get('/')
+async def root():
+    return {'status':'ok', 'timestamp': asyncio.get_event_loop().time()}{
+  "name": "quotex-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "react": "18.x",
+    "react-dom": "18.x",
+    "react-scripts": "5.x"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build",
+    "test": "react-scripts test"
+  }
+}
